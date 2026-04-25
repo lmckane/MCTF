@@ -1,0 +1,12 @@
+numpy
+torch
+gymnasium
+pettingzoo
+tyro
+tensorboard
+
+[ray]
+ray[default]>=2.9
+
+[torch]
+torch>=2.0
