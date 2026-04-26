@@ -1,6 +1,53 @@
+# Workspace-specific excludes
 .claude/
 .cursor/
 transcript_exports/
 CLAUDE.md
 SESSION_EXPORT_2026-04-24.md
 .git-repo-backups/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python caches and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python packaging/build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Python tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Notebook checkpoints
+.ipynb_checkpoints/
+
+# Logs and local artifacts
+*.log
+
+# IDE/OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Training outputs
+**/examples/runs/
+**/examples/models/
