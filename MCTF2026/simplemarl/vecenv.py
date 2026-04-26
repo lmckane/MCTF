@@ -5,8 +5,73 @@ from gymnasium.spaces import Discrete, Box
 import multiprocessing as mp
 import numpy as np
 from multiprocessing import shared_memory
+from pyquaticus.utils.utils import angle180, mag_bearing_to, mag_heading_to_vec
 
-def worker_pettingzoo_zerocopy(conn, env_fn, num_envs, start_idx, shm_config):
+
+def _best_discrete_action_toward_heading(discrete_action_map, rel_heading_target, full_speed_only=True):
+    best_idx = None
+    best_err = None
+    for idx, (spd, rel_hdg) in enumerate(discrete_action_map):
+        if spd <= 0:
+            continue
+        if full_speed_only and spd < 3:
+            continue
+        err = abs(angle180(float(rel_hdg) - float(rel_heading_target)))
+        if best_err is None or err < best_err:
+            best_err = err
+            best_idx = idx
+    if best_idx is None:
+        return 23
+    return int(best_idx)
+
+
+def _apply_boundary_action_shield(env, aid, action_idx, shield_cfg):
+    if shield_cfg is None or (not shield_cfg.get("enabled", False)):
+        return int(action_idx)
+    if not isinstance(env.action_spaces[aid], Discrete):
+        return int(action_idx)
+    if action_idx < 0 or action_idx >= len(env.discrete_action_map):
+        return int(action_idx)
+
+    margin = float(shield_cfg.get("margin", 12.0))
+    full_speed_only = bool(shield_cfg.get("full_speed_only", True))
+    inward_dot_threshold = float(shield_cfg.get("inward_dot_threshold", 0.05))
+
+    player = env.players[aid]
+    idx = env.agents.index(aid)
+    pos = np.asarray(env.state["agent_position"][idx], dtype=np.float32)
+    env_ll = np.asarray(env.env_ll, dtype=np.float32)
+    env_ur = np.asarray(env.env_ur, dtype=np.float32)
+
+    dist_to_edges = np.array(
+        [pos[0] - env_ll[0], env_ur[0] - pos[0], pos[1] - env_ll[1], env_ur[1] - pos[1]],
+        dtype=np.float32,
+    )
+    if np.min(dist_to_edges) > margin:
+        return int(action_idx)
+
+    desired_speed, rel_hdg = env.discrete_action_map[int(action_idx)]
+    if desired_speed <= 0:
+        return int(action_idx)
+
+    cmd_heading = float(player.heading) + float(rel_hdg)
+    cmd_vec = mag_heading_to_vec(1.0, cmd_heading)
+    center = 0.5 * (env_ll + env_ur)
+    to_center = center - pos
+    center_norm = np.linalg.norm(to_center)
+    if center_norm <= 1e-6:
+        return int(action_idx)
+    if float(np.dot(cmd_vec, to_center / center_norm)) >= inward_dot_threshold:
+        return int(action_idx)
+
+    _, rel_to_center = mag_bearing_to(pos, center, float(player.heading))
+    return _best_discrete_action_toward_heading(
+        env.discrete_action_map,
+        rel_to_center,
+        full_speed_only=full_speed_only,
+    )
+
+def worker_pettingzoo_zerocopy(conn, env_fn, num_envs, start_idx, shm_config, action_shield_cfg):
     # Create the local sub-environments for this worker
     envs = [env_fn() for _ in range(num_envs)]
     agents = envs[0].agents
@@ -29,7 +94,18 @@ def worker_pettingzoo_zerocopy(conn, env_fn, num_envs, start_idx, shm_config):
             for i, env in enumerate(envs):
                 # The worker reads actions directly from its shared view
                 # Actions were placed there by the main process
-                actions = {aid: int(shms[aid]['actions'][i]) if isinstance(env.action_spaces[aid], Discrete) else shms[aid]['actions'][i] for aid in agents}
+                actions = {}
+                for aid in agents:
+                    if isinstance(env.action_spaces[aid], Discrete):
+                        proposed = int(shms[aid]["actions"][i])
+                        actions[aid] = _apply_boundary_action_shield(
+                            env,
+                            aid,
+                            proposed,
+                            action_shield_cfg,
+                        )
+                    else:
+                        actions[aid] = shms[aid]["actions"][i]
                 #Check state for terms
                 obs, rews, terms, truncs, _ = env.step(actions)
                 
@@ -55,11 +131,12 @@ def worker_pettingzoo_zerocopy(conn, env_fn, num_envs, start_idx, shm_config):
             break
 
 class SubProcVecEnv:
-    def __init__(self, env_fn, num_workers, num_envs_per_worker):
+    def __init__(self, env_fn, num_workers, num_envs_per_worker, action_shield_cfg=None):
         temp_env = env_fn()
         self.agents = temp_env.agents
         self.num_workers = num_workers
         self.num_envs_per_worker = num_envs_per_worker
+        self.action_shield_cfg = action_shield_cfg
         total_envs = num_workers * num_envs_per_worker
         
         self.shm_blocks = []
@@ -91,7 +168,14 @@ class SubProcVecEnv:
             parent_conn, child_conn = mp.Pipe()
             start_idx = i * num_envs_per_worker
             p = mp.Process(target=worker_pettingzoo_zerocopy, 
-                           args=(child_conn, env_fn, num_envs_per_worker, start_idx, shm_configs))
+                           args=(
+                               child_conn,
+                               env_fn,
+                               num_envs_per_worker,
+                               start_idx,
+                               shm_configs,
+                               self.action_shield_cfg,
+                           ))
             p.daemon = True
             p.start()
             self.conns.append(parent_conn)

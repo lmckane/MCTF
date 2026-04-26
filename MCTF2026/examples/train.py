@@ -5,7 +5,9 @@ import time
 import copy
 import warnings
 from dataclasses import dataclass, field
-import tyro 
+from typing import Optional
+
+import tyro
 from torch.utils.tensorboard import SummaryWriter
 import gymnasium as gym
 import numpy as np 
@@ -22,6 +24,7 @@ from simplemarl.parallel_pet_wrapper import GymnasiumToPettingZooParallel
 from pyquaticus import pyquaticus_v0
 from pyquaticus.mctf26_config import config_dict_std as mctf_config
 from pyquaticus.envs.competition_pyquaticus import CompPyquaticusEnv
+from pyquaticus.utils.utils import angle180, mag_bearing_to, mag_heading_to_vec
 
 
 TRAIN_REWARD_FN_NAME = "mctf_individual_shaping"
@@ -109,8 +112,67 @@ def archive_existing_artifacts(example_dir, save_path):
     return archive_dir
 
 
+def _best_discrete_action_toward_heading(discrete_action_map, rel_heading_target, full_speed_only=True):
+    best_idx = None
+    best_err = None
+    for idx, (spd, rel_hdg) in enumerate(discrete_action_map):
+        if spd <= 0:
+            continue
+        if full_speed_only and spd < 3:
+            continue
+        err = abs(angle180(float(rel_hdg) - float(rel_heading_target)))
+        if best_err is None or err < best_err:
+            best_err = err
+            best_idx = idx
+    if best_idx is None:
+        return 23
+    return int(best_idx)
 
-def run_game(env_fn, policies, num_games, max_steps):
+
+def _apply_boundary_action_shield(env, aid, action_idx, shield_cfg):
+    if shield_cfg is None or (not shield_cfg.get("enabled", False)):
+        return int(action_idx)
+    if action_idx < 0 or action_idx >= len(env.discrete_action_map):
+        return int(action_idx)
+
+    margin = float(shield_cfg.get("margin", 12.0))
+    full_speed_only = bool(shield_cfg.get("full_speed_only", True))
+    inward_dot_threshold = float(shield_cfg.get("inward_dot_threshold", 0.05))
+
+    idx = env.agents.index(aid)
+    player = env.players[aid]
+    pos = np.asarray(env.state["agent_position"][idx], dtype=np.float32)
+    env_ll = np.asarray(env.env_ll, dtype=np.float32)
+    env_ur = np.asarray(env.env_ur, dtype=np.float32)
+    dist_to_edges = np.array(
+        [pos[0] - env_ll[0], env_ur[0] - pos[0], pos[1] - env_ll[1], env_ur[1] - pos[1]],
+        dtype=np.float32,
+    )
+    if np.min(dist_to_edges) > margin:
+        return int(action_idx)
+
+    desired_speed, rel_hdg = env.discrete_action_map[int(action_idx)]
+    if desired_speed <= 0:
+        return int(action_idx)
+
+    cmd_heading = float(player.heading) + float(rel_hdg)
+    cmd_vec = mag_heading_to_vec(1.0, cmd_heading)
+    center = 0.5 * (env_ll + env_ur)
+    to_center = center - pos
+    center_norm = np.linalg.norm(to_center)
+    if center_norm <= 1e-6:
+        return int(action_idx)
+    if float(np.dot(cmd_vec, to_center / center_norm)) >= inward_dot_threshold:
+        return int(action_idx)
+
+    _, rel_to_center = mag_bearing_to(pos, center, float(player.heading))
+    return _best_discrete_action_toward_heading(
+        env.discrete_action_map, rel_to_center, full_speed_only=full_speed_only
+    )
+
+
+
+def run_game(env_fn, policies, num_games, max_steps, action_shield_cfg=None):
     env = env_fn()()
     rews = {aid:0.0 for aid in policies}
     for i in range(num_games):
@@ -123,7 +185,10 @@ def run_game(env_fn, policies, num_games, max_steps):
             for aid in obs:
                 with torch.no_grad():
                     acts,_,_,_ = policies[aid].get_action_and_value(torch.from_numpy(obs[aid]))
-                actions[aid] = acts.detach().cpu().numpy()
+                proposed = int(acts.detach().cpu().item())
+                actions[aid] = _apply_boundary_action_shield(
+                    env, aid, proposed, action_shield_cfg
+                )
             obs, r, terms, truncs,_ = env.step(actions)
             for aid in r:
                 rews[aid] += r[aid]
@@ -133,7 +198,7 @@ def run_game(env_fn, policies, num_games, max_steps):
     return rews
 
 
-def evaluate_behavior(env_fn, policies, num_games, max_steps):
+def evaluate_behavior(env_fn, policies, num_games, max_steps, action_shield_cfg=None):
     env = env_fn()()
     aids = list(policies.keys())
     metrics = {
@@ -164,7 +229,10 @@ def evaluate_behavior(env_fn, policies, num_games, max_steps):
             for aid in obs:
                 with torch.no_grad():
                     acts, _, _, _ = policies[aid].get_action_and_value(torch.from_numpy(obs[aid]))
-                actions[aid] = acts.detach().cpu().numpy()
+                proposed = int(acts.detach().cpu().item())
+                actions[aid] = _apply_boundary_action_shield(
+                    env, aid, proposed, action_shield_cfg
+                )
 
             obs, rews, terms, truncs, _ = env.step(actions)
             cur_state = env.state
@@ -274,6 +342,19 @@ class Args:
     """fraction of normal speed while OOB (lower => stronger recovery pressure)"""
     tag_on_oob: bool = True
     """if true, agents are tagged when they go OOB"""
+    action_shield: bool = True
+    """if true, apply boundary action shield before stepping envs"""
+    action_shield_margin: float = 12.0
+    """distance (meters) from boundary where shield can intervene"""
+    action_shield_inward_dot_threshold: float = 0.05
+    """minimum inward alignment (dot-product) to allow an action near boundary"""
+    action_shield_full_speed_only: bool = True
+    """if true, shield chooses full-speed corrective actions only"""
+    resume_step: Optional[int] = None
+    """if set, load weights from save_path/agent_*/step_{resume_step} before training.
+    total_timesteps is the full cumulative budget (including steps already represented by
+    resume_step); LR annealing and the training loop continue from the matching iteration.
+    Use --no-archive-existing-artifacts when resuming into the same save_path."""
 if __name__ == "__main__":
     args = tyro.cli(Args)
     TRAIN_REWARD_FN_NAME = args.reward_fn
@@ -282,13 +363,26 @@ if __name__ == "__main__":
     args.batch_size = int(args.num_workers*args.num_envs * args.num_steps)
     args.num_minibatches = int(args.batch_size // args.minibatch_size)
     args.num_iterations = args.total_timesteps // args.batch_size
+    resume_start_iteration = 0
+    if args.resume_step is not None:
+        if args.resume_step <= 0:
+            raise ValueError("resume_step must be positive")
+        if args.resume_step % args.batch_size != 0:
+            raise ValueError(
+                f"resume_step ({args.resume_step}) must be divisible by batch_size ({args.batch_size})"
+            )
+        if args.resume_step >= args.total_timesteps:
+            raise ValueError("resume_step must be less than total_timesteps")
+        resume_start_iteration = args.resume_step // args.batch_size
+        if resume_start_iteration >= args.num_iterations:
+            raise ValueError("resume_step implies no remaining iterations for this total_timesteps")
     avg = {}
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
-    global_step = 0
+    global_step = int(args.resume_step) if args.resume_step is not None else 0
     env = make_env()()
     obs_spaces = env.observation_spaces
     act_spaces = env.action_spaces
@@ -334,9 +428,35 @@ if __name__ == "__main__":
             )
         avg[aid] = 0.0
         #TODO add loading PPO and DQN algorithms
-    envs = SubProcVecEnv(make_env(), args.num_workers, args.num_envs)
 
-    for iteration in range(1, args.num_iterations+1):
+    if args.resume_step is not None:
+        for aid in args.to_train:
+            ckpt = os.path.join(_models_root, aid, f"step_{args.resume_step}")
+            if not os.path.isfile(ckpt):
+                raise FileNotFoundError(f"Missing resume checkpoint for {aid}: {ckpt}")
+            state = torch.load(ckpt, map_location=args.device)
+            policies[aid].load_state_dict(state, strict=True)
+        print(f"Resumed all policies from step_{args.resume_step} (iteration {resume_start_iteration}/{args.num_iterations})", flush=True)
+
+    shield_cfg = {
+        "enabled": bool(args.action_shield),
+        "margin": float(args.action_shield_margin),
+        "inward_dot_threshold": float(args.action_shield_inward_dot_threshold),
+        "full_speed_only": bool(args.action_shield_full_speed_only),
+    }
+    if args.action_shield:
+        print(f"Boundary action shield enabled: {shield_cfg}", flush=True)
+    envs = SubProcVecEnv(
+        make_env(),
+        args.num_workers,
+        args.num_envs,
+        action_shield_cfg=shield_cfg if args.action_shield else None,
+    )
+
+    iter_range = range(1, args.num_iterations + 1)
+    if args.resume_step is not None:
+        iter_range = range(resume_start_iteration + 1, args.num_iterations + 1)
+    for iteration in iter_range:
         start_time = time.time()
         for aid in args.to_train:
             policies[aid].anneal_lr(iteration)
@@ -412,7 +532,13 @@ if __name__ == "__main__":
             sw[a].add_scalar("losses/explained_variance", explained_var, global_step)
             sw[a].add_scalar("charts/SPS", int(((args.num_envs*args.num_workers*args.num_steps)/(time.time()-start_time))), global_step)
         if args.eval_interval > 0 and iteration % args.eval_interval == 0:
-            eval_metrics = evaluate_behavior(make_env, policies, args.eval_games, args.num_steps)
+            eval_metrics = evaluate_behavior(
+                make_env,
+                policies,
+                args.eval_games,
+                args.num_steps,
+                action_shield_cfg=shield_cfg if args.action_shield else None,
+            )
             for aid in args.to_train:
                 sw[aid].add_scalar("behavior/oob_entries", eval_metrics[aid]["oob_entries"], global_step)
                 sw[aid].add_scalar("behavior/oob_dwell_steps", eval_metrics[aid]["oob_dwell_steps"], global_step)
